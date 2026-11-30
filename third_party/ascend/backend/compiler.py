@@ -698,6 +698,8 @@ def _run_egraph_map_trial(triton_opt: str, src_path: str, pipeline_str: str, blo
         "returncode": 0,
     }
     log_file = os.path.join(log_dir, f"egraph_{trial_id}.log")
+    map_file = os.path.join(log_dir, f"egraph_{trial_id}.block_map.txt")
+    Path(map_file).write_text(block_map, encoding="utf-8")
     cmd = [
         triton_opt,
         src_path,
@@ -721,6 +723,8 @@ def _run_egraph_map_trial(triton_opt: str, src_path: str, pipeline_str: str, blo
         trial_env.pop("TRITON_ASCEND_CV_BLOCK_MAP", None)
 
     with open(log_file, "w", encoding="utf-8") as lf:
+        lf.write(f"# TRITON_ASCEND_CV_BLOCK_MAP={block_map}\n")
+        lf.flush()
         try:
             ret = subprocess.run(cmd, env=trial_env, stdout=lf, stderr=subprocess.STDOUT, timeout=seed_timeout)
         except subprocess.TimeoutExpired:
@@ -761,7 +765,7 @@ def _run_dynamic_cv_egraph_search(src_path: str, pipeline_str: str, variant_coun
     sys.stdout.flush()
 
     with tempfile.TemporaryDirectory() as trial_tmpdir:
-        dag_path = os.path.join(trial_tmpdir, "main_loop_dag.json")
+        dag_path = os.path.join(log_dir, "main_loop_dag.json")
         base = _run_egraph_map_trial(
             triton_opt, src_path, pipeline_str, "", 0, log_dir,
             os.path.join(trial_tmpdir, "out_egraph_0.mlir"), seed_timeout,
@@ -814,17 +818,43 @@ def _run_dynamic_cv_egraph_search(src_path: str, pipeline_str: str, variant_coun
                     seed_timeout,
                 ))
 
+        summary_rows = [
+            "trial_id\tstatus\tcost\tresource\trecurrence\tub_bytes\tdepth\tstages\tpartition_hash\tmap_file"
+        ]
+        summary_rows.append(
+            f"0\tbaseline\t{base['cost']}\t{base['resource']}\t{base['recurrence']}\t"
+            f"{base['ub_bytes']}\t{base['depth']}\t{base['stages']}\t{base['partition_hash']}\tegraph_0.block_map.txt"
+        )
+
         best = base
         usable = 0
+        rej_counts = {"timeout": 0, "failed": 0, "ub": 0, "depth": 0, "dup_hash": 0}
         for tr in sorted(results, key=lambda x: x["trial_id"]):
-            if tr["timed_out"] or tr["returncode"] != 0 or tr["has_fallback"] or tr["cost"] is None:
+            status = "usable"
+            if tr["timed_out"]:
+                status = "timeout"
+                rej_counts["timeout"] += 1
+            elif tr["returncode"] != 0 or tr["has_fallback"] or tr["cost"] is None:
+                status = f"failed(rc={tr['returncode']},err={tr['err_code']})"
+                rej_counts["failed"] += 1
+            elif tr["ub_bytes"] > baseline_ub + ub_allowance:
+                status = "rej_ub"
+                rej_counts["ub"] += 1
+            elif tr["depth"] > baseline_depth + stage_slack_val:
+                status = "rej_depth"
+                rej_counts["depth"] += 1
+            elif tr["partition_hash"] is not None and tr["partition_hash"] in visited_hashes:
+                status = "dup_hash"
+                rej_counts["dup_hash"] += 1
+
+            summary_rows.append(
+                f"{tr['trial_id']}\t{status}\t{tr['cost']}\t{tr['resource']}\t{tr['recurrence']}\t"
+                f"{tr['ub_bytes']}\t{tr['depth']}\t{tr['stages']}\t{tr['partition_hash']}\t"
+                f"egraph_{tr['trial_id']}.block_map.txt"
+            )
+            if status != "usable":
                 continue
-            if tr["ub_bytes"] > baseline_ub + ub_allowance:
-                continue
-            if tr["depth"] > baseline_depth + stage_slack_val:
-                continue
-            if tr["partition_hash"] is not None and tr["partition_hash"] in visited_hashes:
-                continue
+
             if tr["partition_hash"] is not None:
                 visited_hashes.add(tr["partition_hash"])
             usable += 1
@@ -834,9 +864,14 @@ def _run_dynamic_cv_egraph_search(src_path: str, pipeline_str: str, variant_coun
                       f"{best['cost']} cycles (UB={best['ub_bytes']}B, stages={best['stages']})")
                 sys.stdout.flush()
 
+        Path(os.path.join(log_dir, "egraph_summary.tsv")).write_text(
+            "\n".join(summary_rows) + "\n", encoding="utf-8"
+        )
         Path(os.path.join(log_dir, "best_block_map.txt")).write_text(best["block_map"], encoding="utf-8")
-        print(f"[AddDynamicCVPipeline] egraph search: {usable}/{len(block_maps)} usable, "
-              f"best={best['cost']} cycles (baseline={base['cost']})")
+        print(f"[AddDynamicCVPipeline] egraph search: {usable}/{len(block_maps)} usable "
+              f"(rejected: ub={rej_counts['ub']}, depth={rej_counts['depth']}, "
+              f"dup_hash={rej_counts['dup_hash']}, failed={rej_counts['failed']}, "
+              f"timeout={rej_counts['timeout']}), best={best['cost']} cycles (baseline={base['cost']})")
         sys.stdout.flush()
         return best["block_map"]
 

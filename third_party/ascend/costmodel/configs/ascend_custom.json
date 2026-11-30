@@ -357,7 +357,7 @@
   },
   "synchronisation": {
     "description": "Fixed cost of crossing one synchronisation barrier: the flag write, its propagation, and the wait that observes it. Charged as latency in the block schedule, not as pipe occupancy, because a barrier stops the core from issuing rather than keeping an engine busy -- so it can only ever show up through the recurrence bound, never through the resource bound. UNMEASURED on this target: 0 means the barrier is treated as free, which is what the model did before this field existed. Set it before comparing IR variants that differ in HOW MANY barriers they contain (a finer block partition adds barriers), because at 0 splitting a compute block in two is free and a search over partitions has a degenerate optimum at one operation per block.",
-    "barrier_cycles": 0
+    "barrier_cycles": 50
   },
   "vector_datapath": {
     "description": "MEASURED. Bytes one vector core consumes per cycle. vec_cycle_tables was migrated from a part whose datapath is 128 B/cycle -- a 256-byte repeat at compute=2 -- and its numbers are rescaled by the ratio rather than edited, so the relative cost between intrinsics is preserved. Derived by least squares over three tile configurations spanning 3.1x in total repeats, which gave 0.89 cycles per repeat and, independently and without being fitted, 35.8 cycles of per-instruction startup against the 35 already in the model. That second agreement is what says the formula's shape is right and only this one number was wrong. 0.89 cycles per 256-byte repeat is 288 B/cycle; 256 is the physically natural value next to it and is what is set here, leaving the model about 6% over on the compute term.",

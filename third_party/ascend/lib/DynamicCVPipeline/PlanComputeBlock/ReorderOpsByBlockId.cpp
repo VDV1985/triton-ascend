@@ -21,6 +21,7 @@
  */
 
 #include <algorithm>
+#include <limits>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -382,7 +383,8 @@ struct GroupAdjacencyGraph {
                       const DenseMap<Operation *, int> &opBlockId,
                       ComputeBlockIdManager &bm);
   llvm::FailureOr<SmallVector<int>>
-  computeTopologicalOrder(ArrayRef<int64_t> swapRanks = {});
+  computeTopologicalOrder(ArrayRef<int64_t> swapRanks = {},
+                          const DenseMap<int, size_t> &preferredRank = {});
 };
 
 void dumpGroupAdjacencyGraphToDot(const GroupAdjacencyGraph &graph, const std::string &filename) {
@@ -487,7 +489,9 @@ GroupAdjacencyGraph::GroupAdjacencyGraph(
  * Returns the group IDs in an order that satisfies all dependencies.
  */
 llvm::FailureOr<SmallVector<int>>
-GroupAdjacencyGraph::computeTopologicalOrder(ArrayRef<int64_t> swapRanks) {
+GroupAdjacencyGraph::computeTopologicalOrder(
+    ArrayRef<int64_t> swapRanks,
+    const DenseMap<int, size_t> &preferredRank) {
   SmallVector<int> result;
   SmallVector<unsigned> ready; // Nodes with in-degree 0.
   unsigned n = groupIds.size();
@@ -529,27 +533,49 @@ GroupAdjacencyGraph::computeTopologicalOrder(ArrayRef<int64_t> swapRanks) {
   const ReadyPolicy policy = getReadyPolicy();
   int64_t choiceIdx = 0;
   while (!ready.empty()) {
-    if (ready.size() > 1) {
-      int64_t swapCount = 0;
-      for (int64_t r : swapRanks) {
-        if (r == choiceIdx) {
-          ++swapCount;
+    unsigned cur = 0;
+    if (!preferredRank.empty()) {
+      auto bestIt = ready.begin();
+      size_t bestRank = std::numeric_limits<size_t>::max();
+      for (auto it = ready.begin(); it != ready.end(); ++it) {
+        auto found = preferredRank.find(groupIds[*it]);
+        size_t rank = (found != preferredRank.end())
+                          ? found->second
+                          : std::numeric_limits<size_t>::max();
+        if (rank < bestRank) {
+          bestRank = rank;
+          bestIt = it;
         }
       }
-      if (swapCount > 0) {
-        const size_t shift = static_cast<size_t>(swapCount) % ready.size();
-        if (shift != 0) {
-          if (policy == ReadyPolicy::Fifo) {
-            std::swap(ready[0], ready[shift]);
-          } else {
-            const size_t last = ready.size() - 1;
-            std::swap(ready[last], ready[last - shift]);
+      if (bestRank != std::numeric_limits<size_t>::max()) {
+        cur = *bestIt;
+        ready.erase(bestIt);
+      } else {
+        cur = takeReady(ready, policy);
+      }
+    } else {
+      if (ready.size() > 1) {
+        int64_t swapCount = 0;
+        for (int64_t r : swapRanks) {
+          if (r == choiceIdx) {
+            ++swapCount;
           }
         }
+        if (swapCount > 0) {
+          const size_t shift = static_cast<size_t>(swapCount) % ready.size();
+          if (shift != 0) {
+            if (policy == ReadyPolicy::Fifo) {
+              std::swap(ready[0], ready[shift]);
+            } else {
+              const size_t last = ready.size() - 1;
+              std::swap(ready[last], ready[last - shift]);
+            }
+          }
+        }
+        ++choiceIdx;
       }
-      ++choiceIdx;
+      cur = takeReady(ready, policy);
     }
-    auto cur = takeReady(ready, policy);
 
     result.push_back(groupIds[cur]);
 
@@ -1342,14 +1368,16 @@ size_t countDistinctBlockIds(ArrayRef<Operation *> order,
 static llvm::FailureOr<SmallVector<Operation *>> buildReorderedOps(
     const BlockOpGraph &graph, const DenseMap<Operation *, int> &opBlockId,
     ComputeBlockIdManager &bm, const MemoryDependenceGraph &memGraph,
-    ArrayRef<int64_t> swapRanks = {}) {
+    ArrayRef<int64_t> swapRanks = {},
+    const DenseMap<int, size_t> &preferredRank = {}) {
   SmallVector<Operation *> reordered;
   GroupAdjacencyGraph adjacencyGraph{graph, opBlockId, bm};
 
   // computeTopologicalOrder() consumes inDeg, so keep a copy for the report.
   const SmallVector<unsigned> inDegSnapshot = adjacencyGraph.inDeg;
 
-  auto groupOrderResult = adjacencyGraph.computeTopologicalOrder(swapRanks);
+  auto groupOrderResult =
+      adjacencyGraph.computeTopologicalOrder(swapRanks, preferredRank);
   if (llvm::failed(groupOrderResult)) {
     return llvm::failure();
   }
@@ -1393,7 +1421,8 @@ reorderOpsInBlock(Block &block, const MemoryDependenceGraph &memGraph,
                   ComputeBlockIdManager &bm,
                   std::optional<uint64_t> variantSeed,
                   uint64_t &modulePartitionHash,
-                  ArrayRef<int64_t> swapRanks = {}) {
+                  ArrayRef<int64_t> swapRanks = {},
+                  const DenseMap<int, size_t> &preferredRank = {}) {
   const auto allOps =
       llvm::to_vector(llvm::make_pointer_range(block.without_terminator()));
 
@@ -1457,8 +1486,8 @@ reorderOpsInBlock(Block &block, const MemoryDependenceGraph &memGraph,
     }
   }
 
-  const auto reorderedRes =
-      buildReorderedOps(graph, opBlockId, bm, memGraph, swapRanks);
+  const auto reorderedRes = buildReorderedOps(graph, opBlockId, bm, memGraph,
+                                              swapRanks, preferredRank);
   if (failed(reorderedRes)) {
     return failure();
   }
@@ -1550,6 +1579,17 @@ void ReorderOpsByBlockIdPass::runOnOperation() {
     }
     moduleOp->removeAttr("triton_ascend.cv_pipeline.block_order_swaps");
   }
+  DenseMap<int, size_t> preferredRank;
+  if (auto orderAttr = moduleOp->getAttrOfType<ArrayAttr>(
+          "triton_ascend.cv_pipeline.preferred_block_order")) {
+    size_t rank = 0;
+    for (Attribute elem : orderAttr) {
+      if (auto intAttr = dyn_cast<IntegerAttr>(elem)) {
+        preferredRank[static_cast<int>(intAttr.getInt())] = rank++;
+      }
+    }
+    moduleOp->removeAttr("triton_ascend.cv_pipeline.preferred_block_order");
+  }
   uint64_t modulePartitionHash = 0x243f6a8885a308d3ULL;
 
   auto bm = ComputeBlockIdManager(moduleOp);
@@ -1562,7 +1602,8 @@ void ReorderOpsByBlockIdPass::runOnOperation() {
       return WalkResult::skip();
     }
     if (llvm::failed(reorderOpsInBlock(*block, memGraph, bm, variantSeed,
-                                       modulePartitionHash, swapRanks))) {
+                                       modulePartitionHash, swapRanks,
+                                       preferredRank))) {
       return WalkResult::interrupt();
     }
     return WalkResult::advance();

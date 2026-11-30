@@ -837,7 +837,12 @@ struct ApplyBlockMapPass
         CVPipeline::setFallbackAttr(module, kBlockMapInvalidErrCode);
         return;
       }
-      if (CVPipeline::isSyncOp(ops[idx])) {
+      if (CVPipeline::isSyncOp(ops[idx]) || bm.getBlockIdByOp(ops[idx]) < 0) {
+        continue;
+      }
+      auto ct = CVPipeline::getCoreTypeOfSimpleOpOrCf(ops[idx]);
+      if (ct != CVPipeline::CoreType::CUBE_ONLY &&
+          ct != CVPipeline::CoreType::VECTOR_ONLY) {
         continue;
       }
       auto [it, inserted] = remappedIds.try_emplace(rawBid, -1);
@@ -852,6 +857,21 @@ struct ApplyBlockMapPass
       CVPipeline::setFallbackAttr(module, kBlockMapInvalidErrCode);
       return;
     }
+    // Forward the E-graph block order (ordered by ascending rawBid) to
+    // ReorderOpsByBlockIdPass so independent CUBE/VECTOR swaps are honoured.
+    SmallVector<std::pair<int, int>> orderedBlocks(remappedIds.begin(),
+                                                   remappedIds.end());
+    llvm::sort(orderedBlocks, [](const auto &lhs, const auto &rhs) {
+      return lhs.first < rhs.first;
+    });
+    OpBuilder builder(module.getContext());
+    SmallVector<Attribute> orderAttrs;
+    orderAttrs.reserve(orderedBlocks.size());
+    for (const auto &[rawBid, mappedId] : orderedBlocks) {
+      orderAttrs.push_back(builder.getI64IntegerAttr(mappedId));
+    }
+    module->setAttr("triton_ascend.cv_pipeline.preferred_block_order",
+                    builder.getArrayAttr(orderAttrs));
     // Ensure the following ReorderOpsByBlockIdPass runs in block-level mode
     // and is not skipped by MergeComputeBlockPass's marker.
     module->removeAttr(CVPipeline::kReorderSeed);
