@@ -384,7 +384,7 @@ struct GroupAdjacencyGraph {
                       ComputeBlockIdManager &bm);
   llvm::FailureOr<SmallVector<int>>
   computeTopologicalOrder(ArrayRef<int64_t> swapRanks = {},
-                          const DenseMap<int, size_t> &preferredRank = {});
+                          const DenseMap<int, size_t> &preferredRank = DenseMap<int, size_t>{});
 };
 
 void dumpGroupAdjacencyGraphToDot(const GroupAdjacencyGraph &graph, const std::string &filename) {
@@ -1369,7 +1369,7 @@ static llvm::FailureOr<SmallVector<Operation *>> buildReorderedOps(
     const BlockOpGraph &graph, const DenseMap<Operation *, int> &opBlockId,
     ComputeBlockIdManager &bm, const MemoryDependenceGraph &memGraph,
     ArrayRef<int64_t> swapRanks = {},
-    const DenseMap<int, size_t> &preferredRank = {}) {
+    const DenseMap<int, size_t> &preferredRank = DenseMap<int, size_t>{}) {
   SmallVector<Operation *> reordered;
   GroupAdjacencyGraph adjacencyGraph{graph, opBlockId, bm};
 
@@ -1422,7 +1422,7 @@ reorderOpsInBlock(Block &block, const MemoryDependenceGraph &memGraph,
                   std::optional<uint64_t> variantSeed,
                   uint64_t &modulePartitionHash,
                   ArrayRef<int64_t> swapRanks = {},
-                  const DenseMap<int, size_t> &preferredRank = {}) {
+                  const DenseMap<int, size_t> &preferredRank = DenseMap<int, size_t>{}) {
   const auto allOps =
       llvm::to_vector(llvm::make_pointer_range(block.without_terminator()));
 
