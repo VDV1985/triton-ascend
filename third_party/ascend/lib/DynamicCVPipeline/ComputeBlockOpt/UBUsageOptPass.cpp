@@ -387,7 +387,9 @@ static bool isActiveEndNode(int srcNode, int endNode,
   for (int node : dependNodes) {
     if (nodeBlockId[node] != nodeBlockId[endNode] &&
         nodeBlockId[node] != nodeBlockId[srcNode]) {
-      if (linkIn[node].size() != 0) {
+      if (CVPipeline::getCoreTypeOfSimpleOpOrCf(nodeId2op[node]) !=
+              CVPipeline::CoreType::VECTOR_ONLY ||
+          linkIn[node].size() != 0) {
         return false;
       }
     }
@@ -698,6 +700,8 @@ void mlir::triton::UBUsageOptPass::runOnOperation() {
 
   LOG_DEBUG("=== Pass UBUsageOpt complete ===\n");
   std::cout << "=== Pass UBUsageOpt complete ===" << std::endl;
+
+  LOG_DEBUG("Output mlir:\n" << module << "\n==========\n");
 }
 
 namespace mlir {

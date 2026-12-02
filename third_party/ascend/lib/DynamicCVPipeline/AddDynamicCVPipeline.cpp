@@ -55,6 +55,7 @@
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/DependencyHelper.h"
 #include "ascend/include/DynamicCVPipeline/Common/MemoryEffectsTracker.h"
+#include "ascend/include/DynamicCVPipeline/Common/LoopScheduleAttrs.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Common.h"
 #include "ascend/include/DynamicCVPipeline/EstimateCVPipelineCost.h"
@@ -66,6 +67,7 @@
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/ReorderOpsByBlockId.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlockPass.h"
 #include "ascend/include/DynamicCVPipeline/PreCheckAvailable.h"
+#include "ascend/include/DynamicCVPipeline/ProtectTcbReuse.h"
 #include "ascend/include/DynamicCVPipeline/RemoveAttributes.h"
 #include "ascend/include/DynamicCVPipeline/SeparateMemoryFromComputePass.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflowPass.h"
@@ -83,6 +85,7 @@
 #include <unistd.h>
 #endif
 #include "DynamicCVPipeline/Common/FallbackHelper.h"
+#include "DynamicCVPipeline/Common/TcbPoolUtils.h"
 
 static constexpr const char *DEBUG_TYPE = "add-dynamic-cv-pipeline";
 static constexpr unsigned MAX_RETRY_TIMES = 2;
@@ -879,7 +882,7 @@ struct ApplyBlockMapPass
   }
 };
 
-static inline void addPasses(OpPassManager &pm, int mainLoopUnrollFactor = 0) {
+static inline void addPasses(OpPassManager &pm, bool outerMainLoop, int mainLoopUnrollFactor = 0) {
   // Unroll the main loop once the compute blocks are planned but before the
   // dataflow is split, so that the inter core transfers, their sync flags and
   // the multi buffers below are planned for each unrolled copy separately.
@@ -892,6 +895,8 @@ static inline void addPasses(OpPassManager &pm, int mainLoopUnrollFactor = 0) {
   }
   pm.addPass(createPreCheckAvailablePass());
   pm.addPass(createStandardizeOpPass());
+  if (outerMainLoop)
+    pm.addPass(createNormalizeOuterLoopPass(/*discoverMainLoop=*/true));
   pm.addPass(createPlanComputeBlockPass());
   pm.addPass(createComputeBlockOptPass());
   if (const char *dumpEnv = std::getenv(kDumpDagEnvVar)) {
@@ -939,6 +944,7 @@ static inline void addLatePasses(OpPassManager &pm) {
   pm.addPass(createComputeBlockOptPass());
   pm.addPass(createSplitDataflowPass());
   pm.addPass(createAnalyzeDataFlowPass());
+  pm.addPass(createProtectTcbReusePass());
   pm.addPass(createAllocMultiCachePass());
   pm.addPass(createAddControlFlowConditionPass());
   pm.addPass(createSeparateMemoryFromComputePass());
@@ -976,7 +982,7 @@ struct VariantScore {
 void prepareVariantSearchDialects(MLIRContext *context,
                                  int mainLoopUnrollFactor) {
   OpPassManager searchPM(ModuleOp::getOperationName());
-  addPasses(searchPM, mainLoopUnrollFactor);
+  addPasses(searchPM, false, mainLoopUnrollFactor);
   DialectRegistry dependentDialects;
   searchPM.getDependentDialects(dependentDialects);
   context->appendDialectRegistry(dependentDialects);
@@ -1093,7 +1099,8 @@ void AddDynamicCVPipelinePass::getDependentDialects(
     DialectRegistry &registry) const {
   Base::getDependentDialects(registry);
   OpPassManager tempPM(ModuleOp::getOperationName());
-  addPasses(tempPM, this->mainLoopUnrollFactor);
+  // StandardizeOp registers the dialects needed by NormalizeOuterLoop.
+  addPasses(tempPM, /*outerMainLoop=*/false, this->mainLoopUnrollFactor);
   tempPM.getDependentDialects(registry);
 }
 
@@ -1105,6 +1112,8 @@ void AddDynamicCVPipelinePass::runOnOperation() {
   auto moduleOp = getOperation();
   OpBuilder builder(moduleOp.getContext());
   compileOn91095Flag = this->compileOn91095;
+  const bool enableOuterMainLoop =
+      static_cast<bool>(moduleOp->removeAttr(CVPipeline::kEnableOuterMainLoop));
 
   LDBG("Enter pass");
   moduleOp->removeAttr(CVPipeline::ERRCODE_ATTR);
@@ -1120,7 +1129,7 @@ void AddDynamicCVPipelinePass::runOnOperation() {
   ModuleOp moduleBackup(moduleOp->clone());
 
   auto buildPipeline = [&](PassManager &pm) {
-    addPasses(pm, this->mainLoopUnrollFactor);
+    addPasses(pm, enableOuterMainLoop, this->mainLoopUnrollFactor);
   };
 
   // Try several orderings and keep the cheapest, when asked to. The winning
@@ -1513,6 +1522,12 @@ void AddDynamicCVPipelinePass::runOnOperation() {
       if (tuplePreloadFailed) {
         CVPipeline::setFallbackAttr(moduleOp,
                                     CVPipeline::ERRCODE_TUPLE_PRELOAD_FAILED);
+      }
+      if (CVPipeline::canEnableDynamicPlan(moduleOp)) {
+        moduleOp->setAttr("hivm.dynamic_plan", builder.getBoolAttr(true));
+        if (CVPipeline::canEnableLoadBufferPool(moduleOp)) {
+          moduleOp->setAttr("hivm.load_buffer_pool", builder.getBoolAttr(true));
+        }
       }
       LDBG("Process successfully");
       return;

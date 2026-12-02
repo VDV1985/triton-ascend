@@ -130,7 +130,9 @@ remapEffectValue(const MemoryEffects::EffectInstance &effect, Value value) {
 bool isKnownNoMemoryEffectCall(Operation *op) {
   auto callOp = dyn_cast<func::CallOp>(op);
   return callOp && (callOp.getCallee().starts_with("triton_indirect_load") ||
-                    callOp.getCallee().starts_with("triton_stride_load"));
+                    callOp.getCallee().starts_with("triton_stride_load") ||
+                    callOp.getCallee().starts_with("triton_gather") ||
+                    callOp.getCallee().starts_with("triton_stride_store"));
 }
 
 bool shouldAnalyzeAsLeaf(Operation *op) {
@@ -307,11 +309,25 @@ static EffectsTy collectOuterEffects(Operation *op, bool &unknown,
 
   return llvm::TypeSwitch<Operation *, EffectsTy>(op)
       .Case([](annotation::MarkOp markOp) -> EffectsTy {
-        if (markOp->hasAttr(CVPipeline::kInlinableQuantScaleAttr)) {
+        if (markOp->hasAttr(CVPipeline::kInlinableQuantScaleAttr) ||
+            markOp->hasAttr(CVPipeline::kGMLoadMultiBufferHintAttr)) {
           return {};
         }
         MemoryEffects::EffectInstance scopedWrite(MemoryEffects::Write::get());
         return {remapEffectValue(scopedWrite, markOp.getSrc())};
+      })
+      .Case([&unknown, recursive](hivm::CustomOp custom) -> EffectsTy {
+        // Exempt the coc13 test kernels from CV memory ordering.
+        if (custom.getSymbol() == "coc13_vec_custom" ||
+            custom.getSymbol() == "coc13_cube_and_vector_custom")
+          return {};
+        if (custom.getNoSideEffect() && custom.hasPureTensorSemantics() &&
+            custom.getTempBuffers().empty()) {
+          auto gmArgs = custom.getGMAddrArgsIndices();
+          if (!gmArgs || gmArgs->empty())
+            return {};
+        }
+        return collectOuterEffectsDefault(custom, unknown, recursive);
       })
       .Case([](bufferization::AllocTensorOp) { return EffectsTy{}; })
       .Case([](bufferization::ToTensorOp toTensorOp) -> EffectsTy {

@@ -20,8 +20,9 @@
  * THE SOFTWARE.
  */
 
-#include "DynamicCVPipeline/Common/MemoryEffectsTracker.h"
-#include "DynamicCVPipeline/Common/Utils.h"
+#include "ascend/include/DynamicCVPipeline/Common/BlockDependencyGraph.h"
+#include "ascend/include/DynamicCVPipeline/Common/MemoryEffectsTracker.h"
+#include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Common.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Passes.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Common.h"
@@ -45,6 +46,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Debug.h"
 #include <optional>
+#include <set>
 #include <utility>
 
 static constexpr const char *DEBUG_TYPE = "merge-small-block";
@@ -76,118 +78,10 @@ private:
   const int MIN_VF_SIZE = 3;
 };
 
-inline bool isTensorComputeOpLegacy(Operation *op) {
-  if (llvm::isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp,
-                tensor::EmptyOp>(op)) {
-    return false;
-  }
-  bool allOperandsTensor = llvm::all_of(op->getOperands(), [](Value operand) {
-    return llvm::isa<RankedTensorType>(operand.getType());
-  });
-  bool allResultsTensor = llvm::all_of(op->getResults(), [](Value result) {
-    return llvm::isa<RankedTensorType>(result.getType());
-  });
-  return allOperandsTensor && allResultsTensor;
-}
-
-// Keep this whitelist aligned with NPUIR ArithToHFusion and InlineBrc.
-// The dynamic CV pipeline targets regbase; do not look through casts here.
-static bool isDirectInlineBrcArithUser(Operation *op) {
-  if (!llvm::all_of(op->getOperandTypes(),
-                    [](Type type) { return isa<RankedTensorType>(type); }) ||
-      op->getNumResults() != 1) {
-    return false;
-  }
-  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-  // Static shapes guarantee a fresh tensor.empty destination during lowering.
-  if (!resultType || !resultType.hasStaticShape()) {
-    return false;
-  }
-
-  if (auto cmp = dyn_cast<arith::CmpFOp>(op)) {
-    switch (cmp.getPredicate()) {
-    case arith::CmpFPredicate::ORD:
-    case arith::CmpFPredicate::UNO:
-    case arith::CmpFPredicate::AlwaysTrue:
-    case arith::CmpFPredicate::AlwaysFalse:
-      return false;
-    default:
-      return true;
-    }
-  }
-  if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
-    // Ordered i1 comparisons introduce casts; only accept direct lowering.
-    // Since we disscuss about fill's user, operands in op are allways
-    // RankedTensorType, so we can safely use getElementTypeOrSelf to get the
-    // element type.
-    return !getElementTypeOrSelf(cmp.getLhs().getType()).isInteger(1) ||
-           cmp.getPredicate() == arith::CmpIPredicate::eq ||
-           cmp.getPredicate() == arith::CmpIPredicate::ne;
-  }
-  return isa<arith::AddFOp, arith::AddIOp, arith::SubFOp, arith::SubIOp,
-             arith::MulFOp, arith::MulIOp, arith::DivFOp, arith::DivSIOp,
-             arith::DivUIOp, arith::MaxSIOp, arith::MaxUIOp, arith::MinSIOp,
-             arith::MinUIOp, arith::NegFOp, arith::AndIOp, arith::OrIOp,
-             arith::XOrIOp, arith::MinNumFOp, arith::MinimumFOp,
-             arith::MaxNumFOp, arith::MaximumFOp, arith::RemFOp, arith::RemSIOp,
-             arith::RemUIOp, arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp,
-             arith::FloorDivSIOp, arith::CeilDivSIOp, arith::CeilDivUIOp,
-             arith::SelectOp>(op);
-}
-
-static bool isFillEliminableByInlineBrc(linalg::FillOp fillOp) {
-  if (fillOp->getNumResults() != 1 || fillOp.getInputs().size() != 1 ||
-      !fillOp.getInputs().front().getType().isIntOrFloat() ||
-      !isa<RankedTensorType>(fillOp->getResult(0).getType())) {
-    return false;
-  }
-
-  // Every use must disappear before the fill can be excluded from the count.
-  // Arith users have no DPS inits and lower to fresh destinations above.
-  return llvm::all_of(fillOp->getResult(0).getUsers(),
-                      isDirectInlineBrcArithUser);
-}
-
-inline bool isTensorComputeOp(Operation *op) {
-  auto funcOp = op->getParentOfType<func::FuncOp>();
-  if (funcOp) {
-    constexpr llvm::StringLiteral legacyFuncNames[]{"pcb10_tc01_kernel"};
-    if (llvm::is_contained(legacyFuncNames, funcOp.getSymName())) {
-      return isTensorComputeOpLegacy(op);
-    }
-  }
-  if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
-    if (linalg::isaCopyOpInterface(linalgOp)) {
-      return false;
-    }
-    auto genericOp = dyn_cast<linalg::GenericOp>(op);
-    if (genericOp && linalg::isaBroadcastOpInterface(genericOp).has_value()) {
-      return false;
-    }
-    if (auto fillOp = dyn_cast<linalg::FillOp>(op)) {
-      auto input = fillOp.getInputs()[0];
-      auto constantOp = input.getDefiningOp<arith::ConstantOp>();
-      if (constantOp) {
-        return false;
-      }
-      if (isFillEliminableByInlineBrc(fillOp)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  if (op->hasTrait<mlir::OpTrait::Elementwise>()) {
-    return llvm::any_of(op->getResultTypes(),
-                        [](Type t) { return isa<RankedTensorType>(t); });
-  }
-  return false;
-}
-
 static int cntComputeOps(const llvm::ArrayRef<Operation *> ops) {
   int count = 0;
   for (Operation *op : ops) {
-    if (isTensorComputeOp(op)) {
+    if (CVPipeline::isTensorComputeOp(op)) {
       count++;
     }
   }
@@ -619,6 +513,64 @@ public:
   }
 };
 
+// For a v1 (upBlock) -> v2 (smallBlock) merge where v2 also has a Cube
+// predecessor, allow the merge only in the constrained pattern:
+//   c1 -> v1 -> v2, c1 -> c2 -> v2
+// where:
+//   - v2 has exactly one Cube predecessor c2, and c2's only predecessor is c1
+//   - v2 has no other VECTOR predecessors besides v1 (upBlockIds.size() == 1).
+static bool allowMergeWithSingleCubePredecessor(
+    int smallBlockId, const llvm::SmallDenseSet<int> &upBlockIds, Block *block,
+    CVPipeline::ComputeBlockIdManager &bm,
+    const CVPipeline::MemoryDependenceGraph &memGraph) {
+  if (upBlockIds.size() != 1) {
+    return false;
+  }
+  int upBlockId = *upBlockIds.begin();
+
+  CVPipeline::BlockDependencyGraph graph(block, memGraph, bm);
+  if (failed(graph.buildGraph())) {
+    return false;
+  }
+
+  CVPipeline::BlockNode *smallNode = graph.getBlockNode(smallBlockId);
+  CVPipeline::BlockNode *upNode = graph.getBlockNode(upBlockId);
+  if (!smallNode || !upNode) {
+    return false;
+  }
+
+  // Returns the node's single Cube predecessor, or nullptr if it has none or
+  // more than one.
+  auto getSingleCubePred =
+      [](CVPipeline::BlockNode *node) -> CVPipeline::BlockNode * {
+    CVPipeline::BlockNode *cubePred = nullptr;
+    for (CVPipeline::BlockNode *pred : node->predecessors) {
+      if (pred->isCube) {
+        if (cubePred) {
+          return nullptr;
+        }
+        cubePred = pred;
+      }
+    }
+    return cubePred;
+  };
+
+  // v1 must have exactly one Cube predecessor c1, and c1 must have no
+  // predecessors.
+  CVPipeline::BlockNode *c1 = getSingleCubePred(upNode);
+  if (!c1 || !c1->predecessors.empty()) {
+    return false;
+  }
+
+  // v2 must have exactly one Cube predecessor c2. c2 either has no
+  // predecessor, or its only predecessor is c1.
+  CVPipeline::BlockNode *c2 = getSingleCubePred(smallNode);
+  if (!c2 || c2->predecessors.size() > 1) {
+    return false;
+  }
+  return c2->predecessors.empty() || *c2->predecessors.begin() == c1;
+}
+
 static void collectUpstream(int smallBlockId, Block *block,
                             CVPipeline::ComputeBlockIdManager &bm,
                             SmallVector<int> &candidates,
@@ -638,10 +590,10 @@ static void collectUpstream(int smallBlockId, Block *block,
         continue;
       }
       if (bm.getBlockIdByOp(defInBlock) == -1 ||
-          CVPipeline::getOpCoreType(defInBlock) !=
+          CVPipeline::getCoreTypeOfSimpleOpOrCf(defInBlock) !=
               CVPipeline::CoreType::VECTOR_ONLY) {
         haveCubeLink = true;
-        break;
+        continue;
       }
       int bid = bm.getBlockIdByOp(defInBlock);
       if (bid != -1 && bid != smallBlockId) {
@@ -649,11 +601,9 @@ static void collectUpstream(int smallBlockId, Block *block,
         allDepValues.push_back(operand);
       }
     }
-    if (haveCubeLink) {
-      break;
-    }
   }
-  if (haveCubeLink) {
+  if (haveCubeLink && !allowMergeWithSingleCubePredecessor(
+                          smallBlockId, upBlockIds, block, bm, memGraph)) {
     LOG_DEBUG("Block " << smallBlockId
                        << " has operand defined by CUBE, no up candidates.");
     upBlockIds.clear();
@@ -693,9 +643,8 @@ collectDownstream(int smallBlockId, Block *block,
           continue;
         }
 
-        if (bid == -1 || CVPipeline::getOpCoreType(userInBlock) !=
+        if (bid == -1 || CVPipeline::getCoreTypeOfSimpleOpOrCf(userInBlock) !=
                              CVPipeline::CoreType::VECTOR_ONLY) {
-          // FIXME: wait for multi-region
           haveCubeLink = true;
           break;
         }
@@ -767,20 +716,61 @@ selectMergeTarget(SmallVector<int> &candidates,
   return std::nullopt;
 }
 
-static void getBlockIdsInProgramOrder(Block *block,
-                                      CVPipeline::ComputeBlockIdManager &bm,
-                                      SmallVector<int> &ordered,
-                                      DenseMap<int, int> &id2order) {
+/// Returns failure if a cycle is detected in the dependency graph.
+static LogicalResult getBlockIdsInTopoOrder(
+    Block *block, const CVPipeline::MemoryDependenceGraph &memGraph,
+    CVPipeline::ComputeBlockIdManager &bm, SmallVector<int> &ordered,
+    DenseMap<int, int> &id2order) {
   ordered.clear();
   id2order.clear();
-  llvm::SmallDenseSet<int, 4> seen;
-  for (Operation &op : *block) {
-    int bid = bm.getBlockIdByOp(&op);
-    if (bid != -1 && seen.insert(bid).second) {
-      id2order[bid] = ordered.size();
-      ordered.push_back(bid);
+
+  CVPipeline::BlockDependencyGraph graph(block, memGraph, bm);
+  if (failed(graph.buildGraph())) {
+    return failure();
+  }
+
+  // In-degree of every block, keyed by block id.
+  llvm::DenseMap<int, int> indegree;
+  for (auto &entry : graph.blockNodes) {
+    indegree[entry.first] = entry.second->predecessors.size();
+  }
+
+  std::set<int> ready;
+  for (auto &entry : indegree) {
+    if (entry.second == 0) {
+      ready.insert(entry.first);
     }
   }
+
+  while (!ready.empty()) {
+    int nowBlockId = *ready.begin();
+    ready.erase(ready.begin());
+
+    id2order[nowBlockId] = ordered.size();
+    ordered.push_back(nowBlockId);
+
+    CVPipeline::BlockNode *node = graph.getBlockNode(nowBlockId);
+    if (!node) {
+      continue;
+    }
+
+    for (CVPipeline::BlockNode *succ : node->successors) {
+      if (--indegree[succ->blockId] == 0) {
+        ready.insert(succ->blockId);
+      }
+    }
+  }
+
+  // Blocks still carrying a non-zero in-degree belong to a cycle, which should
+  // not occur for a valid dependency graph, create cycle.
+  for (auto &entry : indegree) {
+    if (entry.second > 0) {
+      LOG_DEBUG("Block " << entry.first
+                         << " has non-zero in-degree, create cycle!");
+      return failure();
+    }
+  }
+  return success();
 }
 
 /// Match the pattern inside a small VECTOR block:
@@ -851,9 +841,13 @@ void MergeSmallBlockPass::runOnOperation() {
   SmallVector<int> orderedBlockIds;
   DenseMap<int, int> id2order;
   module.walk([&](Block *block) {
-    getBlockIdsInProgramOrder(block, bm, orderedBlockIds, id2order);
+    if (failed(getBlockIdsInTopoOrder(block, memGraph, bm, orderedBlockIds,
+                                      id2order))) {
+      CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
+      return WalkResult::interrupt();
+    }
     if (orderedBlockIds.size() < 2) {
-      return;
+      return WalkResult::advance();
     }
 
     for (int nowBlockId : orderedBlockIds) {
@@ -862,7 +856,7 @@ void MergeSmallBlockPass::runOnOperation() {
       if (ops.empty() || cntComputeOps(ops) > MIN_VF_SIZE) {
         continue;
       }
-      if (CVPipeline::getOpCoreType(*ops.begin()) !=
+      if (CVPipeline::getCoreTypeOfSimpleOpOrCf(*ops.begin()) !=
           CVPipeline::CoreType::VECTOR_ONLY) {
         continue;
       }
@@ -907,6 +901,7 @@ void MergeSmallBlockPass::runOnOperation() {
         }
       }
     }
+    return WalkResult::advance();
   });
 }
 
