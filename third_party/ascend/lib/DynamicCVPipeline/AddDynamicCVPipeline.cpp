@@ -669,7 +669,7 @@ struct ApplyGuidedMutationsPass
     // Ensure the following ReorderOpsByBlockIdPass runs in block-level mode
     // and is not skipped by MergeComputeBlockPass's marker.
     module->removeAttr(CVPipeline::kReorderSeed);
-    module->removeAttr(CVPipeline::kMergeComputeBlockApplied);
+    //module->removeAttr(CVPipeline::kMergeComputeBlockApplied);
   }
 };
 
@@ -878,7 +878,7 @@ struct ApplyBlockMapPass
     // Ensure the following ReorderOpsByBlockIdPass runs in block-level mode
     // and is not skipped by MergeComputeBlockPass's marker.
     module->removeAttr(CVPipeline::kReorderSeed);
-    module->removeAttr(CVPipeline::kMergeComputeBlockApplied);
+    //module->removeAttr(CVPipeline::kMergeComputeBlockApplied);
   }
 };
 

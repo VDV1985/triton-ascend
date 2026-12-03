@@ -59,7 +59,6 @@ void MarkMainLoopPass::runOnOperation() {
     return;
   }
 
-  int mainLoopIdCounter = 0;
   SmallVector<Operation *> mainLoops;
 
   const bool outerMainLoop = CVPipeline::hasOuterMainLoop(module);

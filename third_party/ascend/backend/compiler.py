@@ -1538,7 +1538,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
                 os.environ["TRITON_ASCEND_REORDER_SEED"] = orig_reorder_seed
             else:
                 os.environ.pop("TRITON_ASCEND_REORDER_SEED", None)
-        pm.run(mod, 'ttir_to_linalg')
         if "block_batching" in metadata and metadata["block_batching"].get("cv_mode") == "disabled":
             metadata["block_batching"]["lane_scans_lowered"] = ascend.passes.ttir.lower_block_batching_scans(
                 mod, opt.block_batching_factor)

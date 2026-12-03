@@ -575,6 +575,8 @@ GroupAdjacencyGraph::computeTopologicalOrder(
         ++choiceIdx;
       }
       cur = takeReady(ready, policy);
+    }
+  }
   bool hasCubeRun = false;
   while (head < ready.size()) {
     auto cur = ready[head++];
