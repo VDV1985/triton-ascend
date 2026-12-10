@@ -301,7 +301,7 @@ ReadyPolicy getReadyPolicy() {
   static const ReadyPolicy policy = [] {
     const char *env = std::getenv(kReorderPolicyEnvVar.data());
     if (!env) {
-      return ReadyPolicy::Lifo;
+      return ReadyPolicy::Fifo; //Lifo;
     }
     const std::string value = llvm::StringRef(env).lower();
     if (value == "fifo") {
@@ -528,9 +528,99 @@ GroupAdjacencyGraph::computeTopologicalOrder(
                           return computeOpCnt <= PRIVILEGED_MAX_COMPUTE_OP_CNT;
                         });
   ready.append(startingVectorBlocks);
-  unsigned head = 0;
-
+  //unsigned head = 0;
   const ReadyPolicy policy = getReadyPolicy();
+  int64_t choiceIdx = 0;
+  bool hasCubeRun = false;
+  while (!ready.empty()) {
+    unsigned cur = 0;
+    if (!preferredRank.empty()) {
+      auto bestIt = ready.begin();
+      size_t bestRank = std::numeric_limits<size_t>::max();
+      for (auto it = ready.begin(); it != ready.end(); ++it) {
+        auto found = preferredRank.find(groupIds[*it]);
+        size_t rank = (found != preferredRank.end())
+                          ? found->second
+                          : std::numeric_limits<size_t>::max();
+        if (rank < bestRank) {
+          bestRank = rank;
+          bestIt = it;
+        }
+      }
+      if (bestRank != std::numeric_limits<size_t>::max()) {
+        cur = *bestIt;
+        ready.erase(bestIt);
+      } else {
+        cur = takeReady(ready, policy);
+      }
+    } else {
+      if (ready.size() > 1) {
+        int64_t swapCount = 0;
+        for (int64_t r : swapRanks) {
+          if (r == choiceIdx) {
+            ++swapCount;
+          }
+        }
+        if (swapCount > 0) {
+          const size_t shift = static_cast<size_t>(swapCount) % ready.size();
+          if (shift != 0) {
+            if (policy == ReadyPolicy::Fifo) {
+              std::swap(ready[0], ready[shift]);
+            } else {
+              const size_t last = ready.size() - 1;
+              std::swap(ready[last], ready[last - shift]);
+            }
+          }
+        }
+        ++choiceIdx;
+      }
+      cur = takeReady(ready, policy);
+    }
+
+    if (!bm.getOpsRefByBlockId(groupIds[cur]).empty() &&
+        getCoreTypeOfSimpleOpOrCf(
+            bm.getOpsRefByBlockId(groupIds[cur]).front()) ==
+            CVPipeline::CUBE_ONLY) {
+      hasCubeRun = true;
+    }
+
+    result.push_back(groupIds[cur]);
+    SmallVector<unsigned> nextReady;
+    for (unsigned succIdx : succs[cur]) {
+      if (--inDeg[succIdx] == 0) {
+        nextReady.push_back(succIdx);
+      }
+    }
+    std::stable_partition(nextReady.begin(), nextReady.end(),
+                          [this](unsigned idx) {
+                            const auto blockId = groupIds[idx];
+                            const auto ops = bm.getOpsRefByBlockId(blockId);
+                            return ops.empty();
+                          });
+    ready.append(nextReady.begin(), nextReady.end());
+
+    if (!hasCubeRun) {
+      std::stable_partition(
+          ready.begin(), ready.end(), [this](unsigned idx) {
+            const auto blockId = groupIds[idx];
+            const auto ops = bm.getOpsRefByBlockId(blockId);
+            if (!ops.empty() && getCoreTypeOfSimpleOpOrCf(ops.front()) ==
+                                    CVPipeline::CUBE_ONLY) {
+              return false;
+            }
+            auto computeOpCnt = 0;
+            for (auto op : ops) {
+              if (isTensorComputeOp(op)) {
+                computeOpCnt++;
+              }
+            }
+            LOG_DEBUG("Summary new: group id "
+                      << blockId << " compute ops: " << computeOpCnt << "\n");
+            return computeOpCnt <= PRIVILEGED_MAX_COMPUTE_OP_CNT;
+          });
+    }
+  }
+  /*const ReadyPolicy policy = getReadyPolicy();
   int64_t choiceIdx = 0;
   while (!ready.empty()) {
     unsigned cur = 0;
@@ -627,7 +717,7 @@ GroupAdjacencyGraph::computeTopologicalOrder(
     }
   }
 
-  ready.clear();
+  ready.clear();*/
 
   LLVM_DEBUG({
     LOG_DEBUG("Group order: ");
